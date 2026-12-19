@@ -214,324 +214,395 @@ th{font-size:12px;color:var(--muted)}
    <div id="pageContent"></div>
   </div>
  </div>
-</section>
+ </section>
 
 </main>
 
+<!-- Firebase compat SDKs -->
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
 <script>
-const $=id=>document.getElementById(id);
-let accounts=JSON.parse(localStorage.getItem("sa_accounts")||"[]");
-let transactions=JSON.parse(localStorage.getItem("sa_transactions")||"[]");
-let goals=JSON.parse(localStorage.getItem("sa_goals")||"[]");
-let notices=JSON.parse(localStorage.getItem("sa_notices")||"[]");
-let current=null,regRole="",currentPage="Overview";
+const firebaseConfig = {
+  apiKey: "AIzaSyBbJQaiaySA8kTHft7yxWOCFBDPrE49Ug0",
+  authDomain: "smart-allowance.firebaseapp.com",
+  projectId: "smart-allowance",
+  storageBucket: "smart-allowance.firebasestorage.app",
+  messagingSenderId: "63295714149",
+  appId: "1:632957141:web:496ac039adf95cb69ce78c",
+  measurementId: "G-WNRJJCVBT4"
+};
 
-function save(){
- localStorage.setItem("sa_accounts",JSON.stringify(accounts));
- localStorage.setItem("sa_transactions",JSON.stringify(transactions));
- localStorage.setItem("sa_goals",JSON.stringify(goals));
- localStorage.setItem("sa_notices",JSON.stringify(notices));
-}
-function hideAll(){
- ["home","register","login","adminLogin","app"].forEach(id=>$(id).classList.add("hidden"));
-}
-function home(){hideAll();$("home").classList.remove("hidden")}
-function register(role){
- regRole=role;hideAll();$("register").classList.remove("hidden");
- $("regTitle").textContent=role+" Registration";
- $("parentInfo").classList.toggle("hidden",role!=="Student");
- $("regMessage").innerHTML="";$("regForm").reset();
-}
-function loginPage(){hideAll();$("login").classList.remove("hidden");$("loginMessage").innerHTML=""}
-function showReg(msg,good=false){
- $("regMessage").innerHTML=`<div class="notice ${good?"good":"bad"}">${msg}</div>`;
-}
-function submitRegistration(e){
- e.preventDefault();
- let name=$("regName").value.trim(),phone=$("regPhone").value;
- let password=$("regPassword").value;
- if(password!==$("regConfirm").value)return showReg("Passwords do not match.");
- if(!/^[0-9]{10,15}$/.test(phone))return showReg("Enter a valid phone number.");
- if(accounts.some(a=>a.phone===phone))return showReg("Phone number already registered.");
- let pName=$("parentName").value.trim(),pPhone=$("parentPhone").value;
- if(regRole==="Student"&&(!pName||!/^[0-9]{10,15}$/.test(pPhone)))
-  return showReg("Enter the parent's name and valid phone number.");
- accounts.push({
-  id:Date.now(),name,phone,password,role:regRole,
-  parentName:regRole==="Student"?pName:"",
-  parentPhone:regRole==="Student"?pPhone:"",
-  status:"Pending",balance:0,allowance:0,limit:0
- });
- save();$("regForm").reset();
- showReg("Your registration has been sent to the administrator for approval.",true);
-}
-function doLogin(e){
- e.preventDefault();
- let phone=$("loginPhone").value,pass=$("loginPass").value;
- let u=accounts.find(a=>a.phone===phone&&a.password===pass);
- if(!u)return $("loginMessage").innerHTML='<div class="notice bad">Incorrect phone number or password.</div>';
- if(u.status==="Pending")return $("loginMessage").innerHTML='<div class="notice">Your account is waiting for administrator approval. Please try again after the admin approves it.</div>';
- if(u.status==="Rejected")return $("loginMessage").innerHTML='<div class="notice bad">Your registration was rejected. Please contact the administrator.</div>';
- if(u.status!=="Approved")return $("loginMessage").innerHTML='<div class="notice bad">This account cannot sign in.</div>';
- current=u;openApp();
-}
+firebase.initializeApp(firebaseConfig);
+const auth = firebase.auth();
+const db = firebase.firestore();
+const $ = id => document.getElementById(id);
 
-/* PRIVATE ADMIN SETUP
-   First use: Ctrl + Shift + A, then create your own numeric ID,
-   password and six-digit PIN. This is a local demo, not production security.
-*/
+let accounts = [], transactions = [], goals = [], notices = [];
+let current = null, regRole = "", currentPage = "Overview";
+let regConfirmation = null, loginConfirmation = null, adminConfirmation = null;
+let recaptchaReg = null, recaptchaLogin = null, recaptchaAdmin = null;
+let pendingRegistration = null;
+
+function normalizeEgyptPhone(value) {
+  let n = String(value || "").replace(/\D/g, "");
+  if (n.startsWith("00")) n = n.slice(2);
+  if (n.startsWith("20")) return "+" + n;
+  if (n.startsWith("0")) return "+20" + n.slice(1);
+  if (n.length === 10 && n.startsWith("1")) return "+20" + n;
+  throw new Error("Enter a valid Egyptian mobile number, for example 011xxxxxxxx.");
+}
+function showMessage(id, msg, good=false) {
+  const el = $(id);
+  if (el) el.innerHTML = `<div class="notice ${good ? "good" : "bad"}">${safe(msg)}</div>`;
+}
+function hideAll() {
+  ["home","register","login","adminLogin","app"].forEach(id => $(id).classList.add("hidden"));
+}
+function home(){ hideAll(); $("home").classList.remove("hidden"); }
+function register(role) {
+  regRole = role; hideAll(); $("register").classList.remove("hidden");
+  $("regTitle").textContent = role + " Registration";
+  $("parentInfo").classList.toggle("hidden", role !== "Student");
+  $("regMessage").innerHTML = ""; $("regForm").reset();
+  $("regOtpArea").classList.add("hidden");
+  pendingRegistration = null; regConfirmation = null;
+  resetCaptcha("reg");
+}
+function loginPage(){
+  hideAll(); $("login").classList.remove("hidden");
+  $("loginMessage").innerHTML = ""; $("loginOtpArea").classList.add("hidden");
+  loginConfirmation = null; resetCaptcha("login");
+}
 function openAdmin(){
- hideAll();$("adminLogin").classList.remove("hidden");
- $("adminMessage").innerHTML="";
- if(!localStorage.getItem("sa_admin")){
-  $("adminMessage").innerHTML='<div class="notice">First-time setup: create your private administrator credentials below.</div>';
-  $("adminPassword").placeholder="Create your admin password";
- }
+  hideAll(); $("adminLogin").classList.remove("hidden");
+  $("adminMessage").innerHTML = ""; $("adminOtpArea").classList.add("hidden");
+  adminConfirmation = null; resetCaptcha("admin");
 }
-document.addEventListener("keydown",e=>{
- if(e.ctrlKey&&e.shiftKey&&e.key.toLowerCase()==="a")openAdmin();
-});
-function adminLogin(e){
- e.preventDefault();
- let id=$("adminId").value,pass=$("adminPassword").value,pin=$("adminPin").value;
- let saved=localStorage.getItem("sa_admin");
- if(!saved){
-  if(!/^[0-9]{6,15}$/.test(id)||pass.length<8||!/^[0-9]{6}$/.test(pin))
-   return $("adminMessage").innerHTML='<div class="notice bad">Use a numeric ID, password of 8+ characters and a 6-digit PIN.</div>';
-  localStorage.setItem("sa_admin",JSON.stringify({id,pass,pin}));
-  saved=localStorage.getItem("sa_admin");
-  $("adminMessage").innerHTML='<div class="notice good">Admin credentials created. Sign in again.</div>';
-  $("adminPassword").value="";$("adminPin").value="";
-  return;
- }
- let a=JSON.parse(saved);
- if(id!==a.id||pass!==a.pass||pin!==a.pin)
-  return $("adminMessage").innerHTML='<div class="notice bad">Access denied. Check your credentials.</div>';
- current={role:"Admin",name:"Administrator"};
- openApp();
+function resetCaptcha(which) {
+  try {
+    if (which === "reg") { if(recaptchaReg) recaptchaReg.clear(); recaptchaReg=null; }
+    if (which === "login") { if(recaptchaLogin) recaptchaLogin.clear(); recaptchaLogin=null; }
+    if (which === "admin") { if(recaptchaAdmin) recaptchaAdmin.clear(); recaptchaAdmin=null; }
+  } catch(e) {}
 }
-function logout(){current=null;home()}
+function makeCaptcha(which) {
+  const id = which === "reg" ? "recaptcha-container" :
+             which === "login" ? "login-recaptcha-container" : "admin-recaptcha-container";
+  let existing = which === "reg" ? recaptchaReg : which === "login" ? recaptchaLogin : recaptchaAdmin;
+  if (existing) return existing;
+  const verifier = new firebase.auth.RecaptchaVerifier(id, {size:"normal"}, auth);
+  if (which === "reg") recaptchaReg = verifier;
+  else if (which === "login") recaptchaLogin = verifier;
+  else recaptchaAdmin = verifier;
+  return verifier;
+}
+async function sendCode(which, phone) {
+  const formatted = normalizeEgyptPhone(phone);
+  const verifier = makeCaptcha(which);
+  const confirmation = await auth.signInWithPhoneNumber(formatted, verifier);
+  return confirmation;
+}
+function showReg(msg, good=false){ showMessage("regMessage", msg, good); }
+
+async function submitRegistration(e) {
+  e.preventDefault();
+  try {
+    if (!pendingRegistration) {
+      const name = $("regName").value.trim();
+      const phone = normalizeEgyptPhone($("regPhone").value);
+      const pName = $("parentName").value.trim();
+      const pPhone = regRole === "Student" ? normalizeEgyptPhone($("parentPhone").value) : "";
+      if (!name) return showReg("Enter your full name.");
+      if (regRole === "Student" && (!pName || !pPhone)) return showReg("Enter the parent's name and valid phone number.");
+      const existing = await db.collection("users").where("phone", "==", phone).limit(1).get();
+      if (!existing.empty) return showReg("This phone number is already registered.");
+      pendingRegistration = {name, phone, role:regRole, parentName:pName, parentPhone:pPhone};
+      $("sendRegCode").disabled = true;
+      regConfirmation = await sendCode("reg", phone);
+      $("regOtpArea").classList.remove("hidden");
+      $("sendRegCode").classList.add("hidden");
+      showReg("Verification code sent. Enter the code received by SMS.", true);
+      return;
+    }
+    const code = $("regOtp").value.trim();
+    if (!/^\d{6}$/.test(code)) return showReg("Enter the 6-digit SMS code.");
+    const credential = await regConfirmation.confirm(code);
+    const user = credential.user;
+    const data = {
+      uid:user.uid, name:pendingRegistration.name, phone:pendingRegistration.phone,
+      role:pendingRegistration.role, parentName:pendingRegistration.parentName,
+      parentPhone:pendingRegistration.parentPhone, status:"Pending",
+      balance:0, allowance:0, limit:0, createdAt:firebase.firestore.FieldValue.serverTimestamp()
+    };
+    await db.collection("users").doc(user.uid).set(data);
+    $("regForm").reset(); $("regOtpArea").classList.add("hidden");
+    showReg("Your registration has been sent to the administrator for approval. You can sign in after approval.", true);
+    await auth.signOut();
+    pendingRegistration = null; regConfirmation = null;
+  } catch(err) {
+    showReg(firebaseError(err));
+    $("sendRegCode").disabled = false;
+  }
+}
+
+async function doLogin(e) {
+  e.preventDefault();
+  try {
+    if (!loginConfirmation) {
+      const phone = normalizeEgyptPhone($("loginPhone").value);
+      loginConfirmation = await sendCode("login", phone);
+      $("loginOtpArea").classList.remove("hidden");
+      $("sendLoginCode").classList.add("hidden");
+      showMessage("loginMessage","Login code sent by SMS.",true);
+      return;
+    }
+    const code = $("loginOtp").value.trim();
+    if (!/^\d{6}$/.test(code)) return showMessage("loginMessage","Enter the 6-digit SMS code.");
+    const result = await loginConfirmation.confirm(code);
+    await enterUser(result.user, "loginMessage");
+  } catch(err) { showMessage("loginMessage", firebaseError(err)); }
+}
+
+async function adminLogin(e) {
+  e.preventDefault();
+  try {
+    if (!adminConfirmation) {
+      const phone = normalizeEgyptPhone($("adminPhone").value);
+      if (phone !== "+201114294744") throw new Error("This phone number is not the designated administrator number.");
+      adminConfirmation = await sendCode("admin", phone);
+      $("adminOtpArea").classList.remove("hidden");
+      $("sendAdminCode").classList.add("hidden");
+      showMessage("adminMessage","Admin verification code sent by SMS.",true);
+      return;
+    }
+    const code = $("adminOtp").value.trim();
+    if (!/^\d{6}$/.test(code)) return showMessage("adminMessage","Enter the 6-digit SMS code.");
+    const result = await adminConfirmation.confirm(code);
+    const snap = await db.collection("users").doc(result.user.uid).get();
+    if (!snap.exists || snap.data().role !== "Admin") {
+      showMessage("adminMessage",
+        "Phone verified, but Admin access is not activated yet. Your Firebase UID is: " + result.user.uid +
+        ". Add an Admin user document for this UID in Firestore after applying the security rules. Do not share your SMS code.");
+      await auth.signOut();
+      return;
+    }
+    current = {...snap.data(), id:result.user.uid, uid:result.user.uid, role:"Admin"};
+    await loadData(); openApp();
+  } catch(err) { showMessage("adminMessage", firebaseError(err)); }
+}
+
+async function enterUser(user, messageId) {
+  const snap = await db.collection("users").doc(user.uid).get();
+  if (!snap.exists) {
+    await auth.signOut();
+    showMessage(messageId,"No Smart Allowance profile was found for this phone. Please register first.");
+    return;
+  }
+  const data = snap.data();
+  if (data.status === "Pending") {
+    await auth.signOut();
+    showMessage(messageId,"Your account is waiting for administrator approval.");
+    return;
+  }
+  if (data.status === "Rejected") {
+    await auth.signOut();
+    showMessage(messageId,"Your registration was rejected. Please contact the administrator.");
+    return;
+  }
+  if (data.status !== "Approved") {
+    await auth.signOut();
+    showMessage(messageId,"This account is not approved yet.");
+    return;
+  }
+  current = {...data, id:user.uid, uid:user.uid};
+  await loadData(); openApp();
+}
+
+async function loadData() {
+  const uid = current.uid;
+  accounts = []; transactions = []; goals = []; notices = [];
+  if (current.role === "Admin") {
+    const usersSnap = await db.collection("users").get();
+    accounts = usersSnap.docs.map(d=>({...d.data(),id:d.id,uid:d.id}));
+    const txSnap = await db.collection("transactions").get();
+    transactions = txSnap.docs.map(d=>({...d.data(),id:d.id}));
+    const goalsSnap = await db.collection("goals").get();
+    goals = goalsSnap.docs.map(d=>({...d.data(),id:d.id}));
+    const noticesSnap = await db.collection("notices").get();
+    notices = noticesSnap.docs.map(d=>d.data().message);
+  } else {
+    accounts = [current];
+    if (current.role === "Parent") {
+      const kidsSnap = await db.collection("users").where("role","==","Student").where("parentPhone","==",current.phone).get();
+      accounts.push(...kidsSnap.docs.map(d=>({...d.data(),id:d.id,uid:d.id})));
+      const txSnap = await db.collection("transactions").where("parentPhone","==",current.phone).get();
+      transactions = txSnap.docs.map(d=>({...d.data(),id:d.id}));
+    } else {
+      const txSnap = await db.collection("transactions").where("studentUid","==",uid).get();
+      transactions = txSnap.docs.map(d=>({...d.data(),id:d.id}));
+      const goalsSnap = await db.collection("goals").where("studentUid","==",uid).get();
+      goals = goalsSnap.docs.map(d=>({...d.data(),id:d.id}));
+    }
+    const noticesSnap = await db.collection("notices").where("recipientUid","==",uid).get();
+    notices = noticesSnap.docs.map(d=>d.data().message);
+  }
+}
+async function refreshData(){ await loadData(); renderPage(); renderNav(); }
+function logout(){ current=null; accounts=[]; transactions=[]; goals=[]; notices=[]; auth.signOut().finally(home); }
 function openApp(){
- hideAll();$("app").classList.remove("hidden");
- $("welcomeName").textContent="Welcome, "+current.name;
- $("roleLabel").textContent=current.role+" DASHBOARD";
- currentPage="Overview";renderNav();renderPage();
+  hideAll(); $("app").classList.remove("hidden");
+  $("welcomeName").textContent="Welcome, "+current.name;
+  $("roleLabel").textContent=current.role+" DASHBOARD";
+  currentPage="Overview"; renderNav(); renderPage();
 }
 function renderNav(){
- let items=current.role==="Admin"
- ?["Overview","Requests","All Accounts","Transactions"]
- :current.role==="Parent"
- ?["Overview","My Children","Allowance & Limits","Transactions","Notifications","Reports","Financial Tips"]
- :["Overview","My Expenses","Savings Goals","Financial Learning","My Reports"];
- $("navigation").innerHTML=items.map(x=>
-  `<button class="${x===currentPage?"active":""}" onclick="goPage('${x}')">${navIcon(x)} ${x}</button>`
- ).join("");
+  let items=current.role==="Admin" ? ["Overview","Requests","All Accounts","Transactions"] :
+    current.role==="Parent" ? ["Overview","My Children","Allowance & Limits","Transactions","Notifications","Reports","Financial Tips"] :
+    ["Overview","My Expenses","Savings Goals","Financial Learning","My Reports"];
+  $("navigation").innerHTML=items.map(x=>`<button class="${x===currentPage?"active":""}" onclick="goPage('${x}')">${navIcon(x)} ${x}</button>`).join("");
 }
-function navIcon(x){
- return ({Overview:"⌂",Requests:"✓","All Accounts":"♙","My Children":"♧",
- "Allowance & Limits":"$",Transactions:"↔",Notifications:"♢",
- Reports:"▥","My Expenses":"−","Savings Goals":"☆",
- "Financial Learning":"✧","My Reports":"▤","Financial Tips":"✦"})[x]||"•";
-}
-function goPage(p){currentPage=p;renderNav();renderPage()}
-function money(n){return "EGP "+Number(n||0).toLocaleString("en-US")}
-function myKids(){
- return accounts.filter(a=>a.role==="Student"&&a.status==="Approved"&&
- a.parentPhone===current.phone);
-}
-function myTransactions(){
- return transactions.filter(t=>current.role==="Admin"||t.studentPhone===current.phone||
- (current.role==="Parent"&&myKids().some(k=>k.phone===t.studentPhone)));
-}
+function navIcon(x){return ({Overview:"⌂",Requests:"✓","All Accounts":"♙","My Children":"♧","Allowance & Limits":"$",Transactions:"↔",Notifications:"♢",Reports:"▥","My Expenses":"−","Savings Goals":"☆","Financial Learning":"✧","My Reports":"▤","Financial Tips":"✦"})[x]||"•";}
+function goPage(p){currentPage=p;renderNav();renderPage();}
+function money(n){return "EGP "+Number(n||0).toLocaleString("en-US");}
+function myKids(){return accounts.filter(a=>a.role==="Student"&&a.status==="Approved"&&a.parentPhone===current.phone);}
+function myTransactions(){return transactions.filter(t=>current.role==="Admin"||t.studentUid===current.uid||(current.role==="Parent"&&t.parentPhone===current.phone));}
 function renderPage(){
- let html="";
- if(current.role==="Admin")html=adminPage();
- else if(current.role==="Parent")html=parentPage();
- else html=studentPage();
- $("pageContent").innerHTML=html;
+  let html=current.role==="Admin"?adminPage():current.role==="Parent"?parentPage():studentPage();
+  $("pageContent").innerHTML=html;
 }
-function card(title,value,icon){
- return `<div class="card"><div class="symbol">${icon}</div>
- <p class="muted">${title}</p><div class="number">${value}</div></div>`;
-}
-function table(rows,heads){
- return `<div class="table-wrap"><table><thead><tr>${heads.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows||'<tr><td colspan="6">No records found.</td></tr>'}</tbody></table></div>`;
-}
+function card(title,value,icon){return `<div class="card"><div class="symbol">${icon}</div><p class="muted">${title}</p><div class="number">${value}</div></div>`;}
+function table(rows,heads){return `<div class="table-wrap"><table><thead><tr>${heads.map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows||'<tr><td colspan="6">No records found.</td></tr>'}</tbody></table></div>`;}
 function adminPage(){
- let pending=accounts.filter(a=>a.status==="Pending");
- let approved=accounts.filter(a=>a.status==="Approved");
- if(currentPage==="Overview")return `
- <div class="cards">
- ${card("Total Accounts",accounts.length,"♙")}
- ${card("Pending Requests",pending.length,"◷")}
- ${card("Approved Accounts",approved.length,"✓")}
- ${card("Transactions",transactions.length,"↔")}
- </div>
- <div class="panel"><h2>Recent Registration Requests</h2>${requestTable(pending.slice(0,5))}</div>`;
- if(currentPage==="Requests")return `<div class="panel"><h2>Registration Requests</h2>${requestTable(pending)}</div>`;
- if(currentPage==="All Accounts")return `<div class="panel"><h2>All Accounts</h2>${table(accounts.map(a=>`<tr><td>${safe(a.name)}</td><td>${safe(a.phone)}</td><td>${a.role}</td><td>${a.status}</td></tr>`).join(""),["Name","Phone","Role","Status"])}</div>`;
- return `<div class="panel"><h2>All Transactions</h2>${transactionTable(transactions)}</div>`;
+  let pending=accounts.filter(a=>a.status==="Pending"), approved=accounts.filter(a=>a.status==="Approved");
+  if(currentPage==="Overview")return `<div class="cards">${card("Total Accounts",accounts.length,"♙")}${card("Pending Requests",pending.length,"◷")}${card("Approved Accounts",approved.length,"✓")}${card("Transactions",transactions.length,"↔")}</div><div class="panel"><h2>Recent Registration Requests</h2>${requestTable(pending.slice(0,5))}</div>`;
+  if(currentPage==="Requests")return `<div class="panel"><h2>Registration Requests</h2>${requestTable(pending)}</div>`;
+  if(currentPage==="All Accounts")return `<div class="panel"><h2>All Accounts</h2>${table(accounts.map(a=>`<tr><td>${safe(a.name)}</td><td>${safe(a.phone)}</td><td>${safe(a.role)}</td><td>${safe(a.status)}</td></tr>`).join(""),["Name","Phone","Role","Status"])}</div>`;
+  return `<div class="panel"><h2>All Transactions</h2>${transactionTable(transactions)}</div>`;
 }
-function requestTable(list){
- return table(list.map(a=>`<tr>
- <td>${safe(a.name)}</td><td>${safe(a.phone)}</td><td>${a.role}</td>
- <td>${a.role==="Student"?safe(a.parentName)+"<br>"+safe(a.parentPhone):"—"}</td>
- <td><button class="success" onclick="approve(${a.id})">Approve</button>
- <button class="danger" onclick="reject(${a.id})">Reject</button></td></tr>`).join(""),
- ["Name","Phone","Role","Parent details","Decision"]);
+function requestTable(list){return table(list.map(a=>`<tr><td>${safe(a.name)}</td><td>${safe(a.phone)}</td><td>${safe(a.role)}</td><td>${a.role==="Student"?safe(a.parentName)+"<br>"+safe(a.parentPhone):"—"}</td><td><button class="success" onclick="approve('${a.uid}')">Approve</button> <button class="danger" onclick="reject('${a.uid}')">Reject</button></td></tr>`).join(""),["Name","Phone","Role","Parent details","Decision"]);}
+async function approve(uid){
+  try {
+    await db.collection("users").doc(uid).update({status:"Approved"});
+    const u=accounts.find(a=>a.uid===uid);
+    if(u) await db.collection("notices").add({recipientUid:uid,message:"Your Smart Allowance account has been approved.",createdAt:firebase.firestore.FieldValue.serverTimestamp()});
+    await refreshData();
+  } catch(e){alert(firebaseError(e));}
 }
-function approve(id){
- let a=accounts.find(x=>x.id===id);if(!a)return;
- a.status="Approved";notices.unshift("Your account request was approved: "+a.name);
- save();renderPage();renderNav();
-}
-function reject(id){
- let a=accounts.find(x=>x.id===id);if(!a)return;
- a.status="Rejected";save();renderPage();renderNav();
+async function reject(uid){
+  try {await db.collection("users").doc(uid).update({status:"Rejected"});await refreshData();}
+  catch(e){alert(firebaseError(e));}
 }
 function parentPage(){
- let kids=myKids(),total=kids.reduce((s,k)=>s+k.balance,0);
- if(currentPage==="Overview")return `
- <div class="cards">${card("My Children",kids.length,"♧")}
- ${card("Combined Balance",money(total),"$")}
- ${card("Recent Transactions",myTransactions().length,"↔")}</div>
- <div class="panel"><h2>My Children</h2>${kids.map(k=>`
- <div class="row"><div><b>${safe(k.name)}</b><p class="muted small">${safe(k.phone)}</p></div>
- <div><b>${money(k.balance)}</b><p class="muted small">Available balance</p></div></div>`).join("")||"No approved children linked yet."}</div>
- <div class="panel"><h2>Recent Activity</h2>${transactionTable(myTransactions().slice(-5).reverse())}</div>`;
- if(currentPage==="My Children")return `
- <div class="panel"><h2>My Children</h2>
- ${kids.map(k=>`<div class="row"><div><b>${safe(k.name)}</b><p class="muted small">${safe(k.phone)}</p></div>
- <span class="tag good">${money(k.balance)}</span></div>`).join("")||"No children linked."}</div>`;
- if(currentPage==="Allowance & Limits")return `
- <div class="panel"><h2>Manage Allowance</h2>
- <p class="muted">Set allowance and spending limit for each child.</p>
- ${kids.map(k=>`<div class="panel"><b>${safe(k.name)}</b>
- <form onsubmit="setAllowance(event,${k.id})">
- <label>Allowance amount (EGP)</label><input id="allow-${k.id}" type="number" min="0" value="${k.allowance}">
- <label>Spending limit (EGP)</label><input id="limit-${k.id}" type="number" min="0" value="${k.limit}">
- <button class="primary">Save settings</button>
- </form>
- <form onsubmit="sendAllowance(event,${k.id})">
- <label>Add money to balance (EGP)</label><input id="add-${k.id}" type="number" min="1" required>
- <button class="secondary">Add Allowance</button></form></div>`).join("")||"No approved children."}</div>`;
- if(currentPage==="Transactions")return `<div class="panel"><h2>Family Transactions</h2>${transactionTable(myTransactions().slice().reverse())}</div>`;
- if(currentPage==="Notifications")return `<div class="panel"><h2>Notifications</h2>${notices.map(n=>`<div class="notice">${safe(n)}</div>`).join("")||"No notifications yet."}</div>`;
- if(currentPage==="Reports")return `<div class="panel"><h2>Family Spending Report</h2>${kids.map(k=>{
- let spent=transactions.filter(t=>t.studentPhone===k.phone).reduce((s,t)=>s+t.amount,0);
- return `<div class="row"><b>${safe(k.name)}</b><span>${money(spent)} spent</span></div>`}).join("")}</div>`;
- return learningPage();
+  let kids=myKids(), total=kids.reduce((s,k)=>s+Number(k.balance||0),0);
+  if(currentPage==="Overview")return `<div class="cards">${card("My Children",kids.length,"♧")}${card("Combined Balance",money(total),"$")}${card("Recent Transactions",myTransactions().length,"↔")}</div><div class="panel"><h2>My Children</h2>${kids.map(k=>`<div class="row"><div><b>${safe(k.name)}</b><p class="muted small">${safe(k.phone)}</p></div><div><b>${money(k.balance)}</b><p class="muted small">Available balance</p></div></div>`).join("")||"No approved children linked yet."}</div><div class="panel"><h2>Recent Activity</h2>${transactionTable(myTransactions().slice(-5).reverse())}</div>`;
+  if(currentPage==="My Children")return `<div class="panel"><h2>My Children</h2>${kids.map(k=>`<div class="row"><div><b>${safe(k.name)}</b><p class="muted small">${safe(k.phone)}</p></div><span class="tag good">${money(k.balance)}</span></div>`).join("")||"No children linked."}</div>`;
+  if(currentPage==="Allowance & Limits")return `<div class="panel"><h2>Manage Allowance</h2><p class="muted">Set allowance and spending limit for each child.</p>${kids.map(k=>`<div class="panel"><b>${safe(k.name)}</b><form onsubmit="setAllowance(event,'${k.uid}')"><label>Allowance amount (EGP)</label><input id="allow-${k.uid}" type="number" min="0" value="${Number(k.allowance||0)}"><label>Spending limit (EGP)</label><input id="limit-${k.uid}" type="number" min="0" value="${Number(k.limit||0)}"><button class="primary">Save settings</button></form><form onsubmit="sendAllowance(event,'${k.uid}')"><label>Add money to balance (EGP)</label><input id="add-${k.uid}" type="number" min="1" required><button class="secondary">Add Allowance</button></form></div>`).join("")||"No approved children."}</div>`;
+  if(currentPage==="Transactions")return `<div class="panel"><h2>Family Transactions</h2>${transactionTable(myTransactions().slice().reverse())}</div>`;
+  if(currentPage==="Notifications")return `<div class="panel"><h2>Notifications</h2>${notices.map(n=>`<div class="notice">${safe(n)}</div>`).join("")||"No notifications yet."}</div>`;
+  if(currentPage==="Reports")return `<div class="panel"><h2>Family Spending Report</h2>${kids.map(k=>{let spent=transactions.filter(t=>t.studentUid===k.uid&&t.type==="Expense").reduce((s,t)=>s+t.amount,0);return `<div class="row"><b>${safe(k.name)}</b><span>${money(spent)} spent</span></div>`}).join("")}</div>`;
+  return learningPage();
 }
-function setAllowance(e,id){
- e.preventDefault();let k=accounts.find(a=>a.id===id);
- k.allowance=Number($("allow-"+id).value);
- k.limit=Number($("limit-"+id).value);save();
- notices.unshift("Allowance settings updated for "+k.name);
- renderPage();
+async function setAllowance(e,uid){
+  e.preventDefault();
+  try {
+    const allowance=Number($("allow-"+uid).value), limit=Number($("limit-"+uid).value);
+    if(allowance<0||limit<0)throw new Error("Amounts cannot be negative.");
+    await db.collection("users").doc(uid).update({allowance,limit});
+    await refreshData();
+  } catch(err){alert(firebaseError(err));}
 }
-function sendAllowance(e,id){
- e.preventDefault();let k=accounts.find(a=>a.id===id);
- let amount=Number($("add-"+id).value);
- if(amount<=0)return;
- k.balance+=amount;
- transactions.push({id:Date.now(),studentPhone:k.phone,studentName:k.name,
- title:"Allowance received",amount,type:"Allowance",date:new Date().toLocaleString()});
- notices.unshift("Allowance added for "+k.name+": "+money(amount));
- save();renderPage();
+async function sendAllowance(e,uid){
+  e.preventDefault();
+  try {
+    const k=accounts.find(a=>a.uid===uid), amount=Number($("add-"+uid).value);
+    if(!k||amount<=0)throw new Error("Enter a valid amount.");
+    await db.collection("users").doc(uid).update({balance:firebase.firestore.FieldValue.increment(amount)});
+    await db.collection("transactions").add({studentUid:uid,studentPhone:k.phone,parentPhone:current.phone,studentName:k.name,title:"Allowance received",amount,type:"Allowance",date:new Date().toLocaleString(),createdAt:firebase.firestore.FieldValue.serverTimestamp()});
+    await db.collection("notices").add({recipientUid:uid,message:"Allowance added: "+money(amount),createdAt:firebase.firestore.FieldValue.serverTimestamp()});
+    await refreshData();
+  } catch(err){alert(firebaseError(err));}
 }
 function studentPage(){
- let mine=transactions.filter(t=>t.studentPhone===current.phone);
- if(currentPage==="Overview")return `
- <div class="cards">${card("Available Balance",money(current.balance),"$")}
- ${card("My Expenses",mine.filter(t=>t.type==="Expense").length,"↘")}
- ${card("Savings Goals",goals.filter(g=>g.phone===current.phone).length,"☆")}</div>
- <div class="panel"><h2>Quick Expense Entry</h2>${expenseForm()}</div>
- <div class="panel"><h2>Recent Transactions</h2>${transactionTable(mine.slice(-5).reverse())}</div>`;
- if(currentPage==="My Expenses")return `
- <div class="panel"><h2>Record an Expense</h2>${expenseForm()}</div>
- <div class="panel"><h2>Expense History</h2>${transactionTable(mine.slice().reverse())}</div>`;
- if(currentPage==="Savings Goals")return savingsPage();
- if(currentPage==="Financial Learning")return learningPage();
- return `<div class="panel"><h2>My Financial Report</h2>
- ${card("Total Spent",money(mine.filter(t=>t.type==="Expense").reduce((s,t)=>s+t.amount,0)),"↘")}
- ${transactionTable(mine.slice().reverse())}</div>`;
+  let mine=transactions.filter(t=>t.studentUid===current.uid);
+  if(currentPage==="Overview")return `<div class="cards">${card("Available Balance",money(current.balance),"$")}${card("My Expenses",mine.filter(t=>t.type==="Expense").length,"↘")}${card("Savings Goals",goals.length,"☆")}</div><div class="panel"><h2>Quick Expense Entry</h2>${expenseForm()}</div><div class="panel"><h2>Recent Transactions</h2>${transactionTable(mine.slice(-5).reverse())}</div>`;
+  if(currentPage==="My Expenses")return `<div class="panel"><h2>Record an Expense</h2>${expenseForm()}</div><div class="panel"><h2>Expense History</h2>${transactionTable(mine.slice().reverse())}</div>`;
+  if(currentPage==="Savings Goals")return savingsPage();
+  if(currentPage==="Financial Learning")return learningPage();
+  return `<div class="panel"><h2>My Financial Report</h2>${card("Total Spent",money(mine.filter(t=>t.type==="Expense").reduce((s,t)=>s+t.amount,0)),"↘")}${transactionTable(mine.slice().reverse())}</div>`;
 }
-function expenseForm(){
- return `<form onsubmit="addExpense(event)">
- <label>What did you spend money on?</label>
- <input id="expenseTitle" placeholder="Example: Books, lunch, transport" required>
- <label>Amount (EGP)</label><input id="expenseAmount" type="number" min="1" required>
- <button class="primary">Save Expense</button></form>`;
+function expenseForm(){return `<form onsubmit="addExpense(event)"><label>What did you spend money on?</label><input id="expenseTitle" placeholder="Example: Books, lunch, transport" required><label>Amount (EGP)</label><input id="expenseAmount" type="number" min="1" required><button class="primary">Save Expense</button></form>`;}
+async function addExpense(e){
+  e.preventDefault();
+  try {
+    const title=$("expenseTitle").value.trim(), amount=Number($("expenseAmount").value);
+    const snap=await db.collection("users").doc(current.uid).get(), a=snap.data();
+    if(amount<=0||amount>Number(a.balance||0))throw new Error("Not enough balance.");
+    const txSnap=await db.collection("transactions").where("studentUid","==",current.uid).where("type","==","Expense").get();
+    const spent=txSnap.docs.reduce((s,d)=>s+Number(d.data().amount||0),0);
+    if(Number(a.limit||0)>0 && spent+amount>Number(a.limit))throw new Error("This expense exceeds the spending limit set by your parent.");
+    await db.collection("users").doc(current.uid).update({balance:firebase.firestore.FieldValue.increment(-amount)});
+    await db.collection("transactions").add({studentUid:current.uid,studentPhone:current.phone,parentPhone:a.parentPhone||"",studentName:current.name,title,amount,type:"Expense",date:new Date().toLocaleString(),createdAt:firebase.firestore.FieldValue.serverTimestamp()});
+    await db.collection("notices").add({recipientUid:current.uid,message:"Expense recorded: "+money(amount)+" - "+title,createdAt:firebase.firestore.FieldValue.serverTimestamp()});
+    const fresh=await db.collection("users").doc(current.uid).get(); current={...fresh.data(),uid:current.uid,id:current.uid};
+    await refreshData();
+  } catch(err){alert(firebaseError(err));}
 }
-function addExpense(e){
- e.preventDefault();
- let title=$("expenseTitle").value.trim(),amount=Number($("expenseAmount").value);
- let a=accounts.find(x=>x.id===current.id);
- if(amount<=0||amount>a.balance)return alert("Not enough balance.");
- if(a.limit>0){
-  let spent=transactions.filter(t=>t.studentPhone===a.phone&&t.type==="Expense")
-   .reduce((s,t)=>s+t.amount,0);
-  if(spent+amount>a.limit)return alert("This expense exceeds the spending limit set by your parent.");
- }
- a.balance-=amount;
- transactions.push({id:Date.now(),studentPhone:a.phone,studentName:a.name,
- title,amount,type:"Expense",date:new Date().toLocaleString()});
- notices.unshift(a.name+" recorded an expense of "+money(amount)+": "+title);
- save();current=a;renderPage();
-}
-function transactionTable(list){
- return table(list.map(t=>`<tr><td>${safe(t.date||"")}</td>
- <td>${safe(t.studentName||"")}</td><td>${safe(t.title)}</td>
- <td>${t.type==="Expense"?"−":"+"}${money(t.amount)}</td>
- <td><span class="tag ${t.type==="Expense"?"bad":"good"}">${t.type}</span></td></tr>`).join(""),
- ["Date","Student","Description","Amount","Type"]);
-}
+function transactionTable(list){return table(list.map(t=>`<tr><td>${safe(t.date||"")}</td><td>${safe(t.studentName||"")}</td><td>${safe(t.title||"")}</td><td>${t.type==="Expense"?"−":"+"}${money(t.amount)}</td><td><span class="tag ${t.type==="Expense"?"bad":"good"}">${safe(t.type||"")}</span></td></tr>`).join(""),["Date","Student","Description","Amount","Type"]);}
 function savingsPage(){
- let mine=goals.filter(g=>g.phone===current.phone);
- return `<div class="panel"><h2>Create a Savings Goal</h2>
- <form onsubmit="addGoal(event)">
- <label>Goal name</label><input id="goalName" required placeholder="Example: New bicycle">
- <label>Target amount (EGP)</label><input id="goalTarget" type="number" min="1" required>
- <button class="primary">Create Goal</button></form></div>
- <div class="grid2">${mine.map(g=>`<div class="panel"><h3>${safe(g.name)}</h3>
- <p>${money(g.saved)} / ${money(g.target)}</p>
- <div class="progress"><div style="width:${Math.min(100,g.saved/g.target*100)}%"></div></div>
- <form onsubmit="addSavings(event,${g.id})">
- <input id="save-${g.id}" type="number" min="1" placeholder="Amount to save" required>
- <button class="secondary">Add Savings</button></form></div>`).join("")||"No savings goals yet."}</div>`;
+  return `<div class="panel"><h2>Create a Savings Goal</h2><form onsubmit="addGoal(event)"><label>Goal name</label><input id="goalName" required placeholder="Example: New bicycle"><label>Target amount (EGP)</label><input id="goalTarget" type="number" min="1" required><button class="primary">Create Goal</button></form></div><div class="grid2">${goals.map(g=>`<div class="panel"><h3>${safe(g.name)}</h3><p>${money(g.saved)} / ${money(g.target)}</p><div class="progress"><div style="width:${Math.min(100,Number(g.saved||0)/Number(g.target||1)*100)}%"></div></div><form onsubmit="addSavings(event,'${g.id}')"><input id="save-${g.id}" type="number" min="1" placeholder="Amount to save" required><button class="secondary">Add Savings</button></form></div>`).join("")||"No savings goals yet."}</div>`;
 }
-function addGoal(e){
- e.preventDefault();goals.push({id:Date.now(),phone:current.phone,
- name:$("goalName").value.trim(),target:Number($("goalTarget").value),saved:0});
- save();renderPage();
+async function addGoal(e){
+  e.preventDefault();
+  try {
+    const name=$("goalName").value.trim(),target=Number($("goalTarget").value);
+    if(target<=0)throw new Error("Enter a valid target amount.");
+    await db.collection("goals").add({studentUid:current.uid,phone:current.phone,name,target,saved:0,createdAt:firebase.firestore.FieldValue.serverTimestamp()});
+    await refreshData();
+  } catch(err){alert(firebaseError(err));}
 }
-function addSavings(e,id){
- e.preventDefault();let g=goals.find(x=>x.id===id);
- let amount=Number($("save-"+id).value);
- let a=accounts.find(x=>x.id===current.id);
- if(amount<=0||amount>a.balance)return alert("Not enough balance.");
- a.balance-=amount;g.saved+=amount;
- transactions.push({id:Date.now(),studentPhone:a.phone,studentName:a.name,
- title:"Savings: "+g.name,amount,type:"Savings",date:new Date().toLocaleString()});
- save();current=a;renderPage();
+async function addSavings(e,id){
+  e.preventDefault();
+  try {
+    const amount=Number($("save-"+id).value), goal=goals.find(g=>g.id===id);
+    const userSnap=await db.collection("users").doc(current.uid).get(), user=userSnap.data();
+    if(!goal||amount<=0||amount>Number(user.balance||0))throw new Error("Not enough balance.");
+    await db.collection("users").doc(current.uid).update({balance:firebase.firestore.FieldValue.increment(-amount)});
+    await db.collection("goals").doc(id).update({saved:firebase.firestore.FieldValue.increment(amount)});
+    await db.collection("transactions").add({studentUid:current.uid,studentPhone:current.phone,studentName:current.name,title:"Savings: "+goal.name,amount,type:"Savings",date:new Date().toLocaleString(),createdAt:firebase.firestore.FieldValue.serverTimestamp()});
+    const fresh=await db.collection("users").doc(current.uid).get(); current={...fresh.data(),uid:current.uid,id:current.uid};
+    await refreshData();
+  } catch(err){alert(firebaseError(err));}
 }
 function learningPage(){
- let lessons=[
- ["Needs vs Wants","Learn the difference between things you need and things you want."],
- ["Build a Budget","Plan how to use your allowance before spending it."],
- ["Save for a Goal","Set a goal and save small amounts regularly."],
- ["Smart Spending","Compare choices and think before buying."]
- ];
- return `<div class="grid2">${lessons.map((l,i)=>`<div class="panel">
- <div class="symbol">0${i+1}</div><h2>${l[0]}</h2>
- <p class="muted">${l[1]}</p><span class="tag good">Financial Learning</span>
- </div>`).join("")}</div>`;
+  let lessons=[["Needs vs Wants","Learn the difference between things you need and things you want."],["Build a Budget","Plan how to use your allowance before spending it."],["Save for a Goal","Set a goal and save small amounts regularly."],["Smart Spending","Compare choices and think before buying."]];
+  return `<div class="grid2">${lessons.map((l,i)=>`<div class="panel"><div class="symbol">0${i+1}</div><h2>${l[0]}</h2><p class="muted">${l[1]}</p><span class="tag good">Financial Learning</span></div>`).join("")}</div>`;
 }
-function safe(s){
- return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",
- ">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function safe(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function firebaseError(err){
+  const code=err && err.code;
+  const map={
+    "auth/invalid-phone-number":"The phone number is invalid. Use an Egyptian mobile number.",
+    "auth/too-many-requests":"Too many attempts. Wait a while and try again.",
+    "auth/quota-exceeded":"Firebase SMS quota has been reached. Try later or check your Firebase plan.",
+    "auth/invalid-verification-code":"The SMS code is incorrect.",
+    "auth/code-expired":"The SMS code expired. Request a new one.",
+    "auth/captcha-check-failed":"reCAPTCHA verification failed. Refresh the page and try again.",
+    "permission-denied":"Firestore blocked this action. Check that the security rules have been installed.",
+    "failed-precondition":"Firestore needs an index or database setup. Check the Firebase console."
+  };
+  return map[code] || (err && err.message) || "Something went wrong. Please try again.";
 }
 home();
+</script>
+
+<script>
+window.home=home; window.register=register; window.loginPage=loginPage;
+window.openAdmin=openAdmin; window.submitRegistration=submitRegistration;
+window.doLogin=doLogin; window.adminLogin=adminLogin; window.logout=logout;
+window.goPage=goPage; window.approve=approve; window.reject=reject;
+window.setAllowance=setAllowance; window.sendAllowance=sendAllowance;
+window.addExpense=addExpense; window.addGoal=addGoal; window.addSavings=addSavings;
 </script>
 </body>
 </html>
